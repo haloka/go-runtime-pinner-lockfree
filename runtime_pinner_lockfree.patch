@@ -1,0 +1,647 @@
+diff --git a/src/runtime/mheap.go b/src/runtime/mheap.go
+index b33d73b4..522108e7 100644
+--- a/src/runtime/mheap.go
++++ b/src/runtime/mheap.go
+@@ -509,7 +509,7 @@ type mspan struct {
+ 	allocCountBeforeCache uint16        // a copy of allocCount that is stored just before this span is cached
+ 	elemsize              uintptr       // computed from sizeclass or from npages
+ 	limit                 uintptr       // end of data in span
+-	speciallock           mutex         // guards specials list and changes to pinnerBits
++	speciallock           mutex         // guards specials list, pinnerBits allocation, and multipin bit and counter updates
+ 	specials              *special      // linked list of special records sorted by offset.
+ 	userArenaChunkFree    addrRange     // interval for managing chunk allocation
+ 	largeType             *_type        // malloc header for large objects.
+diff --git a/src/runtime/pinner.go b/src/runtime/pinner.go
+index e3a001c1..c80caa9c 100644
+--- a/src/runtime/pinner.go
++++ b/src/runtime/pinner.go
+@@ -6,6 +6,7 @@ package runtime
+ 
+ import (
+ 	"internal/abi"
++	"internal/goarch"
+ 	"internal/runtime/atomic"
+ 	"unsafe"
+ )
+@@ -157,9 +158,10 @@ func isPinned(ptr unsafe.Pointer) bool {
+ 		return false
+ 	}
+ 	objIndex := span.objIndex(uintptr(ptr))
+-	pinState := pinnerBits.ofObject(objIndex)
++	wordp, pinMask, _ := pinnerBits.wordOfObject(objIndex)
++	pinned := atomic.Load(wordp)&pinMask != 0
+ 	KeepAlive(ptr) // make sure ptr is alive until we are done so the span can't be freed
+-	return pinState.isPinned()
++	return pinned
+ }
+ 
+ // setPinned marks a Go pointer as pinned. It returns false for non-Go pointers.
+@@ -179,27 +181,69 @@ func setPinned(ptr unsafe.Pointer) bool {
+ 
+ 	objIndex := span.objIndex(uintptr(ptr))
+ 
+-	lock(&span.speciallock) // guard against concurrent pin and unpin operations
++	// Fast path: if pinnerBits already exists and this object is unpinned
++	// (00 -> 01), transition lock-free with a 32-bit atomic CAS. Retry a
++	// bounded number of times on unrelated neighbor updates in the same
++	// 32-bit word; on multipin or sustained contention, fall back to
++	// setPinnedSlow under speciallock so preemption-disabled time stays bounded.
++	if pinnerBits := span.getPinnerBits(); pinnerBits != nil {
++		wordp, pinMask, multiMask := pinnerBits.wordOfObject(objIndex)
++		for range 3 {
++			old := atomic.Load(wordp)
++			if old&(pinMask|multiMask) != 0 {
++				break
++			}
++			if atomic.Cas(wordp, old, old|pinMask) {
++				releasem(mp)
++				KeepAlive(ptr)
++				return true
++			}
++		}
++		setPinnedSlow(span, pinnerBits, objIndex, wordp, pinMask, multiMask)
++		releasem(mp)
++		KeepAlive(ptr)
++		return true
++	}
+ 
+-	pinnerBits := span.getPinnerBits()
++	setPinnedSlow(span, nil, objIndex, nil, 0, 0)
++	releasem(mp)
++	KeepAlive(ptr)
++	return true
++}
++
++//go:noinline
++func setPinnedSlow(span *mspan, pinnerBits *pinnerBits, objIndex uintptr, wordp *uint32, pinMask, multiMask uint32) {
++	lock(&span.speciallock) // guard pinnerBits creation and multipin counters
+ 	if pinnerBits == nil {
+-		pinnerBits = span.newPinnerBits()
+-		span.setPinnerBits(pinnerBits)
++		pinnerBits = span.getPinnerBits()
++		if pinnerBits == nil {
++			pinnerBits = span.newPinnerBits()
++			span.setPinnerBits(pinnerBits)
++		}
++		wordp, pinMask, multiMask = pinnerBits.wordOfObject(objIndex)
+ 	}
+-	pinState := pinnerBits.ofObject(objIndex)
+-	if pinState.isPinned() {
+-		// multiple pins on same object, set multipin bit
+-		pinState.setMultiPinned(true)
+-		// and increase the pin counter
++	bothMask := pinMask | multiMask
++	for {
++		old := atomic.Load(wordp)
++		if old&bothMask == 0 {
++			// Object became unpinned before we acquired speciallock.
++			if atomic.Cas(wordp, old, old|pinMask) {
++				break
++			}
++			continue
++		}
++		if old&multiMask == 0 {
++			// Transition 01 -> 11 before incPinCounter so any concurrent
++			// lock-free unpin sees 11 and must wait on speciallock.
++			if !atomic.Cas(wordp, old, old|multiMask) {
++				continue
++			}
++		}
+ 		offset := objIndex * span.elemsize
+ 		span.incPinCounter(offset)
+-	} else {
+-		// set pin bit
+-		pinState.setPinned(true)
++		break
+ 	}
+ 	unlock(&span.speciallock)
+-	releasem(mp)
+-	return true
+ }
+ 
+ // unpinObjects unpins a bounded prefix of refs in the same span and returns
+@@ -211,106 +255,156 @@ func unpinObjects(refs []unsafe.Pointer) int {
+ 	}
+ 	mp := acquirem()
+ 	span.ensureSwept()
+-	lock(&span.speciallock)
+ 	pinnerBits := span.getPinnerBits()
+ 	if pinnerBits == nil {
++		releasem(mp)
+ 		throw("runtime.Pinner: object already unpinned")
+ 	}
+ 
++	// Fast path for the common 1-ref unpin (01 -> 00) with zero loop overhead.
++	if len(refs) == 1 {
++		objIndex := span.objIndex(uintptr(refs[0]))
++		wordp, pinMask, multiMask := pinnerBits.wordOfObject(objIndex)
++		for range 3 {
++			old := atomic.Load(wordp)
++			if old&(pinMask|multiMask) != pinMask {
++				break
++			}
++			if atomic.Cas(wordp, old, old&^pinMask) {
++				releasem(mp)
++				KeepAlive(refs)
++				return 1
++			}
++		}
++		n := unpinObjectsSlow(span, pinnerBits, refs, 0, 1)
++		releasem(mp)
++		KeepAlive(refs)
++		return n
++	}
++
+ 	// Bound the work done with preemption disabled, even for repeated pins
+ 	// of the same object. The caller can be preempted between batches.
+ 	const maxBatch = 64
+ 	base, limit := span.base(), span.limit
++	limitN := min(len(refs), maxBatch)
+ 	n := 0
+-	for n < min(len(refs), maxBatch) {
++
++	// Lock-free fast path for singly-pinned objects (01 -> 00).
++	// Check the first object before coalescing so multipinned batches (such as
++	// tiny blocks or repeated pins of one object) enter unpinObjectsSlow immediately.
++	casRetries := 0
++	for n < limitN {
+ 		ptr := uintptr(refs[n])
+ 		if ptr < base || ptr >= limit {
+-			break
++			releasem(mp)
++			KeepAlive(refs)
++			return n
+ 		}
+ 		objIndex := span.objIndex(ptr)
+-		// Reload the byte for each reference: previous updates may have
+-		// changed another object's bits in the same byte.
+-		pinState := pinnerBits.ofObject(objIndex)
+-		if pinState.isPinned() {
+-			if pinState.isMultiPinned() {
+-				offset := objIndex * span.elemsize
+-				if !span.decPinCounter(offset) {
+-					// counter is 0, clear multipin bit
+-					pinState.setMultiPinned(false)
+-				}
+-			} else {
+-				// no multipins recorded. unpin object.
+-				pinState.setPinned(false)
++		wordp, pinMask, multiMask := pinnerBits.wordOfObject(objIndex)
++		old := atomic.Load(wordp)
++		if old&(pinMask|multiMask) != pinMask {
++			break
++		}
++		clearMask := pinMask
++		k := n + 1
++		for k < limitN {
++			nptr := uintptr(refs[k])
++			if nptr < base || nptr >= limit {
++				break
+ 			}
+-		} else {
+-			// unpinning unpinned object, bail out
+-			throw("runtime.Pinner: object already unpinned")
++			nwordp, npinMask, nmultiMask := pinnerBits.wordOfObject(span.objIndex(nptr))
++			if nwordp != wordp || clearMask&npinMask != 0 {
++				break
++			}
++			if old&(npinMask|nmultiMask) != npinMask {
++				break
++			}
++			clearMask |= npinMask
++			k++
+ 		}
+-		n++
++		if !atomic.Cas(wordp, old, old&^clearMask) {
++			casRetries++
++			if casRetries < 3 {
++				continue
++			}
++			break
++		}
++		casRetries = 0
++		n = k
++	}
++	if n < limitN {
++		n = unpinObjectsSlow(span, pinnerBits, refs, n, limitN)
+ 	}
+-	unlock(&span.speciallock)
+ 	releasem(mp)
+ 	KeepAlive(refs)
+ 	return n
+ }
+ 
+-type pinState struct {
+-	bytep   *uint8
+-	byteVal uint8
+-	mask    uint8
+-}
+-
+-// nosplit, because it's called by isPinned, which is nosplit
+-//
+-//go:nosplit
+-func (v *pinState) isPinned() bool {
+-	return (v.byteVal & v.mask) != 0
+-}
+-
+-func (v *pinState) isMultiPinned() bool {
+-	return (v.byteVal & (v.mask << 1)) != 0
+-}
+-
+-func (v *pinState) setPinned(val bool) {
+-	v.set(val, false)
+-}
+-
+-func (v *pinState) setMultiPinned(val bool) {
+-	v.set(val, true)
+-}
+-
+-// set sets the pin bit of the pinState to val. If multipin is true, it
+-// sets/unsets the multipin bit instead.
+-//
+-// The caller must hold the span's speciallock from the call to ofObject
+-// through the call to set, since set updates the whole byte.
+-func (v *pinState) set(val bool, multipin bool) {
+-	mask := v.mask
+-	if multipin {
+-		mask <<= 1
+-	}
+-	if (v.byteVal&mask != 0) == val {
+-		return
+-	}
+-	if val {
+-		v.byteVal |= mask
+-	} else {
+-		v.byteVal &^= mask
++//go:noinline
++func unpinObjectsSlow(span *mspan, pinnerBits *pinnerBits, refs []unsafe.Pointer, n, limitN int) int {
++	base, limit := span.base(), span.limit
++	lock(&span.speciallock)
++	for n < limitN {
++		ptr := uintptr(refs[n])
++		if ptr < base || ptr >= limit {
++			break
++		}
++		objIndex := span.objIndex(ptr)
++		wordp, pinMask, multiMask := pinnerBits.wordOfObject(objIndex)
++		old := atomic.Load(wordp)
++		if old&pinMask == 0 {
++			unlock(&span.speciallock)
++			throw("runtime.Pinner: object already unpinned")
++		}
++		if old&multiMask != 0 {
++			offset := objIndex * span.elemsize
++			if !span.decPinCounter(offset) {
++				// Counter reached 0: transition 11 -> 01 atomically so
++				// concurrent fast-path updates to other objects in wordp
++				// are never lost. Holding speciallock guarantees no other
++				// caller can modify this object's bits while multiMask is set.
++				atomic.And(wordp, ^multiMask)
++			}
++		} else {
++			// Singly pinned (01 -> 00): clear pinMask in one atomic RMW without
++			// spinning on unrelated fast-path traffic in wordp. Holding
++			// speciallock prevents any concurrent 01 -> 11 promotion.
++			if atomic.And32(wordp, ^pinMask)&pinMask == 0 {
++				unlock(&span.speciallock)
++				throw("runtime.Pinner: object already unpinned")
++			}
++		}
++		n++
+ 	}
+-	atomic.Store8(v.bytep, v.byteVal)
++	unlock(&span.speciallock)
++	return n
+ }
+ 
+ // pinnerBits is the same type as gcBits but has different methods.
++// All concurrent accesses to pinnerBits words use 4-byte-aligned 32-bit
++// atomics (Load, Cas, And) so there are no mixed-width atomic accesses.
+ type pinnerBits gcBits
+ 
+-// ofObject returns the pinState of the n'th object.
+-// nosplit, because it's called by isPinned, which is nosplit
++// wordOfObject returns the 4-byte aligned word pointer and bit masks for the
++// n'th object's (pinBit, multiPinBit) pair. pinnerBits allocations are 8-byte
++// aligned and padded to 8 bytes by newMarkBits / pinnerBitSize.
+ //
+ //go:nosplit
+-func (p *pinnerBits) ofObject(n uintptr) pinState {
+-	bytep, mask := (*gcBits)(p).bitp(n * 2)
+-	byteVal := atomic.Load8(bytep)
+-	return pinState{bytep, byteVal, mask}
++func (p *pinnerBits) wordOfObject(n uintptr) (wordp *uint32, pinMask, multiMask uint32) {
++	bitIdx := n * 2
++	byteIdx := bitIdx >> 3
++	wordp = (*uint32)(add(unsafe.Pointer(&p.x), byteIdx&^3))
++	subByte := byteIdx & 3
++	var byteShift uintptr
++	if goarch.BigEndian {
++		byteShift = (3 - subByte) * 8
++	} else {
++		byteShift = subByte * 8
++	}
++	pinMask = uint32(1) << (byteShift + (bitIdx & 7))
++	multiMask = pinMask << 1
++	return wordp, pinMask, multiMask
+ }
+ 
+ func (s *mspan) pinnerBitSize() uintptr {
+diff --git a/src/runtime/pinner_test.go b/src/runtime/pinner_test.go
+index b8751833..e9cfdb63 100644
+--- a/src/runtime/pinner_test.go
++++ b/src/runtime/pinner_test.go
+@@ -6,7 +6,10 @@ package runtime_test
+ 
+ import (
+ 	"runtime"
++	"slices"
+ 	"strconv"
++	"sync"
++	"sync/atomic"
+ 	"testing"
+ 	"time"
+ 	"unsafe"
+@@ -651,3 +654,282 @@ func TestPinnerConstStringData(t *testing.T) {
+ 		t.Fatal("not marked as pinned")
+ 	}
+ }
++
++func TestPinnerWordBoundaries(t *testing.T) {
++	// Verify all 16 bit-pair positions across 4 consecutive 32-bit pinnerBits
++	// words, including coalesced batch unpin, 01 -> 11 -> 01 -> 00 transitions,
++	// and refreshPinnerBits across GC cycles.
++	type scanObj8 struct {
++		p *byte
++	}
++	const n = 64
++	const step = uintptr(8) // size class 1 elemsize on both 32-bit and 64-bit
++	pool := make([]*scanObj8, 2048)
++	for i := range pool {
++		pool[i] = new(scanObj8)
++	}
++	bySpan := make(map[uintptr][]*scanObj8)
++	for _, o := range pool {
++		bySpan[uintptr(unsafe.Pointer(o))>>13] = append(bySpan[uintptr(unsafe.Pointer(o))>>13], o)
++	}
++	var objs []*scanObj8
++	for spanKey, list := range bySpan {
++		if len(list) < n {
++			continue
++		}
++		slices.SortFunc(list, func(a, b *scanObj8) int {
++			pa, pb := uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b))
++			if pa < pb {
++				return -1
++			}
++			if pa > pb {
++				return 1
++			}
++			return 0
++		})
++		spanBase := spanKey << 13
++		for start := 0; start+n <= len(list); start++ {
++			firstAddr := uintptr(unsafe.Pointer(list[start]))
++			if ((firstAddr - spanBase) / step) % 16 != 0 {
++				continue
++			}
++			contiguous := true
++			for j := 1; j < n; j++ {
++				if uintptr(unsafe.Pointer(list[start+j]))-uintptr(unsafe.Pointer(list[start+j-1])) != step {
++					contiguous = false
++					break
++				}
++			}
++			if contiguous {
++				objs = list[start : start+n]
++				break
++			}
++		}
++		if objs != nil {
++			break
++		}
++	}
++	if len(objs) != n {
++		t.Skip("could not find 64 contiguous 8-byte objects aligned to a 32-bit pinnerBits word boundary (e.g. under -asan)")
++	}
++
++	var pEven, pOdd, pQuad runtime.Pinner
++	defer pEven.Unpin()
++	defer pOdd.Unpin()
++	defer pQuad.Unpin()
++
++	for i := 0; i < n; i += 2 {
++		pEven.Pin(objs[i])
++	}
++	for i := range n {
++		got := runtime.IsPinned(unsafe.Pointer(objs[i]))
++		want := i%2 == 0
++		if got != want {
++			t.Fatalf("after pEven.Pin: index %d IsPinned=%v, want %v", i, got, want)
++		}
++	}
++
++	for i := 1; i < n; i += 2 {
++		pOdd.Pin(objs[i])
++	}
++	for i := 0; i < n; i += 4 {
++		pQuad.Pin(objs[i])
++	}
++	for i := range n {
++		if !runtime.IsPinned(unsafe.Pointer(objs[i])) {
++			t.Fatalf("after all pins: index %d IsPinned=false, want true", i)
++		}
++	}
++
++	// Unpin pEven: indices 2 mod 4 transition 01 -> 00, while indices 0 mod 4
++	// transition 11 -> 01 and must remain pinned.
++	pEven.Unpin()
++	runtime.GC()
++	for i := range n {
++		got := runtime.IsPinned(unsafe.Pointer(objs[i]))
++		want := i%4 != 2
++		if got != want {
++			t.Fatalf("after pEven.Unpin+GC: index %d IsPinned=%v, want %v", i, got, want)
++		}
++	}
++
++	pOdd.Unpin()
++	runtime.GC()
++	for i := range n {
++		got := runtime.IsPinned(unsafe.Pointer(objs[i]))
++		want := i%4 == 0
++		if got != want {
++			t.Fatalf("after pOdd.Unpin+GC: index %d IsPinned=%v, want %v", i, got, want)
++		}
++	}
++
++	pQuad.Unpin()
++	runtime.GC()
++	for i := range n {
++		if runtime.IsPinned(unsafe.Pointer(objs[i])) {
++			t.Fatalf("after pQuad.Unpin+GC: index %d IsPinned=true, want false", i)
++		}
++		if c := runtime.GetPinCounter(unsafe.Pointer(objs[i])); c != nil {
++			t.Fatalf("after pQuad.Unpin+GC: index %d leaked pin counter = %d", i, *c)
++		}
++	}
++}
++
++func TestPinnerConcurrentSharedSpan(t *testing.T) {
++	iters := 10000
++	if testing.Short() {
++		iters = 1000
++	}
++	const nObjs = 64
++	objs := make([]*obj, nObjs)
++	for i := range objs {
++		objs[i] = new(obj)
++	}
++
++	var wg sync.WaitGroup
++
++	// 1) Distinct objects packed in shared 32-bit pinnerBits words (00 <-> 01).
++	for i := 1; i <= 16; i++ {
++		wg.Add(1)
++		go func(o *obj) {
++			defer wg.Done()
++			var p runtime.Pinner
++			defer p.Unpin()
++			for range iters {
++				p.Pin(o)
++				if !runtime.IsPinned(unsafe.Pointer(o)) {
++					t.Errorf("object not pinned immediately after Pin")
++					return
++				}
++				p.Unpin()
++				if runtime.IsPinned(unsafe.Pointer(o)) {
++					t.Errorf("exclusively owned object still pinned after Unpin")
++					return
++				}
++			}
++		}(objs[i])
++	}
++
++	// 2) Same object hammered concurrently (00 <-> 01 <-> 11 + specialPinCounter).
++	sharedObj := objs[0]
++	for range 8 {
++		wg.Add(1)
++		go func() {
++			defer wg.Done()
++			var p runtime.Pinner
++			defer p.Unpin()
++			for range iters / 2 {
++				p.Pin(sharedObj)
++				p.Pin(sharedObj)
++				if !runtime.IsPinned(unsafe.Pointer(sharedObj)) {
++					t.Errorf("shared object not pinned while held by Pinner")
++					return
++				}
++				p.Unpin()
++			}
++		}()
++	}
++
++	// 3) Batch multi-object pin/unpin mixing singly-pinned and multipinned objects.
++	for g := range 4 {
++		wg.Add(1)
++		go func(base int) {
++			defer wg.Done()
++			var p runtime.Pinner
++			defer p.Unpin()
++			for range iters / 2 {
++				p.Pin(objs[base])
++				p.Pin(objs[base+1])
++				p.Pin(objs[base+2])
++				p.Pin(sharedObj)
++				p.Pin(objs[base+3])
++				p.Unpin()
++			}
++		}(20 + g*4)
++	}
++
++	// 4) Throttled concurrent GC cycles exercising sweep + refreshPinnerBits
++	// without starving workers on GOMAXPROCS=1 / gccheckmark=1.
++	done := make(chan struct{})
++	gcDone := make(chan struct{})
++	go func() {
++		defer close(gcDone)
++		for {
++			select {
++			case <-done:
++				return
++			default:
++				runtime.GC()
++				time.Sleep(time.Millisecond)
++			}
++		}
++	}()
++
++	wg.Wait()
++	close(done)
++	<-gcDone
++	runtime.GC()
++
++	for i, o := range objs {
++		if runtime.IsPinned(unsafe.Pointer(o)) {
++			t.Fatalf("object %d leaked pin after all goroutines finished", i)
++		}
++		if c := runtime.GetPinCounter(unsafe.Pointer(o)); c != nil {
++			t.Fatalf("object %d leaked pin counter = %d after all goroutines finished", i, *c)
++		}
++	}
++}
++
++func BenchmarkPinnerPinUnpinSameSpanDistinctCacheLines(b *testing.B) {
++	// Pointer-containing 8-byte objects (size class 1): 1,008 objects per 8 KiB
++	// span on 64-bit and 992 on 32-bit (after in-span heapBits). Either layout
++	// spans 4 distinct 64-byte pinnerBits cache lines (256 slots per cache line).
++	type scanObj8 struct {
++		p *byte
++	}
++	objs := make([]*scanObj8, 4096)
++	for i := range objs {
++		objs[i] = new(scanObj8)
++	}
++
++	bySpan := make(map[uintptr][]*scanObj8)
++	for _, o := range objs {
++		spanKey := uintptr(unsafe.Pointer(o)) >> 13
++		bySpan[spanKey] = append(bySpan[spanKey], o)
++	}
++	var spanObjs []*scanObj8
++	for _, list := range bySpan {
++		if len(list) >= 832 {
++			slices.SortFunc(list, func(a, b *scanObj8) int {
++				pa, pb := uintptr(unsafe.Pointer(a)), uintptr(unsafe.Pointer(b))
++				if pa < pb {
++					return -1
++				}
++				if pa > pb {
++					return 1
++				}
++				return 0
++			})
++			spanObjs = list
++			break
++		}
++	}
++	if len(spanObjs) < 832 {
++		b.Skipf("could not find a single 8 KiB span with >= 832 8-byte objects (e.g. under -asan)")
++	}
++
++	maxSlots := min(256, len(spanObjs)-3*256)
++	var next atomic.Uint64
++	b.ResetTimer()
++	b.RunParallel(func(pb *testing.PB) {
++		id := int(next.Add(1) - 1)
++		bucket := id % 4
++		slot := (id / 4) % maxSlots
++		o := spanObjs[bucket*256+slot]
++		var p runtime.Pinner
++		for pb.Next() {
++			p.Pin(o)
++			p.Unpin()
++		}
++	})
++}

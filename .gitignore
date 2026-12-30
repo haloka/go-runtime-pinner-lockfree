@@ -1,0 +1,8 @@
+*.exe
+*.test
+*.prof
+*.out
+*.log
+go-tip/
+__pycache__/
+*.py[cod]

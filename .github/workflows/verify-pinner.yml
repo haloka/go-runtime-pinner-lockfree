@@ -1,0 +1,333 @@
+name: Verify runtime.Pinner Lock-Free Fast Path
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+    inputs:
+      go_ref:
+        description: "golang/go branch, tag, or commit SHA to patch and test"
+        type: string
+        default: "master"
+      run_ab_bench:
+        description: "Run interleaved AB/BA benchmarks comparing clean master vs patched master"
+        type: boolean
+        default: true
+
+jobs:
+  resolve-go-ref:
+    name: Resolve golang/go commit SHA
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      head_sha: ${{ steps.resolve.outputs.head_sha }}
+    steps:
+      - name: Resolve ref to immutable commit SHA
+        id: resolve
+        shell: bash
+        env:
+          GO_REF: ${{ inputs.go_ref || 'master' }}
+        run: |
+          if [[ "$GO_REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            SHA="$GO_REF"
+          else
+            SHA=$(git ls-remote https://github.com/golang/go.git "$GO_REF" | awk 'NR==1 {print $1}')
+          fi
+          if [ -z "$SHA" ]; then
+            echo "Failed to resolve golang/go ref: $GO_REF" >&2
+            exit 1
+          fi
+          echo "Resolved golang/go ($GO_REF) -> $SHA"
+          echo "head_sha=$SHA" >> "$GITHUB_OUTPUT"
+
+  stable-repro:
+    name: Stable Go Stress & Baseline (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, ubuntu-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup stable Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          check-latest: true
+          cache: false
+
+      - name: Vet and run concurrency stress test
+        shell: bash
+        run: |
+          go version
+          go vet ./...
+          go test -v -count=3 -run '^TestPinnerConcurrentSharedSpan$' .
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            go test -race -short -v -count=1 -run '^TestPinnerConcurrentSharedSpan$' .
+          fi
+
+      - name: Run baseline scaling microbenchmark on stable Go
+        shell: bash
+        run: |
+          if ! OUT=$(go test -run='^$' -bench='^(BenchmarkPinnerSameSpanDistinctCacheLines|BenchmarkPinnerSharedSpan48B|BenchmarkPinnerIsolatedSpan8KB)$' -benchtime=200ms -count=3 -cpu=1,4 . 2>&1); then
+            echo "$OUT"
+            exit 1
+          fi
+          echo "$OUT"
+          {
+            echo "## Stable Go Baseline: \`${{ matrix.os }}\`"
+            echo "- **Go**: \`$(go version)\`"
+            echo '```text'
+            echo "$OUT"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  gotip-patch-verify:
+    name: Go Tip + Lock-Free Pinner Patch (${{ matrix.os }})
+    needs: resolve-go-ref
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, windows-2025, ubuntu-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          path: repro
+          persist-credentials: false
+
+      - name: Setup bootstrap Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: 'stable'
+          check-latest: true
+          cache: false
+
+      - name: Shallow fetch pinned golang/go commit (LF line endings)
+        shell: bash
+        env:
+          HEAD_SHA: ${{ needs.resolve-go-ref.outputs.head_sha }}
+        run: |
+          git init go-tip
+          cd go-tip
+          git config core.autocrlf false
+          git fetch --depth 1 https://github.com/golang/go.git "$HEAD_SHA"
+          git -c advice.detachedHead=false checkout FETCH_HEAD
+          HEAD_DATE=$(git show -s --format=%ci HEAD)
+          echo "golang/go HEAD: $HEAD_SHA ($HEAD_DATE)"
+          echo "HEAD_SHA=$HEAD_SHA" >> "$GITHUB_ENV"
+
+      - name: Build clean golang/go toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          for /f "delims=" %%i in ('go env GOROOT') do set "GOROOT_BOOTSTRAP=%%i"
+          set CGO_ENABLED=0
+          cd /d go-tip\src || exit /b 1
+          call make.bat
+
+      - name: Build clean golang/go toolchain (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          export GOROOT_BOOTSTRAP="$(go env GOROOT)"
+          cd go-tip/src
+          ./make.bash
+
+      - name: Pre-compile baseline test binaries (Windows)
+        if: runner.os == 'Windows' && (github.event_name != 'workflow_dispatch' || inputs.run_ab_bench)
+        shell: pwsh
+        run: |
+          $env:GOROOT = (Resolve-Path .\go-tip).Path
+          $env:GOTOOLCHAIN = 'local'
+          $goTip = Join-Path $env:GOROOT 'bin\go.exe'
+          & $goTip test -c -o .\rt_base.test.exe runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Push-Location .\repro
+          & $goTip test -c -o ..\repo_base.test.exe .
+          $code = $LASTEXITCODE
+          Pop-Location
+          if ($code -ne 0) { exit $code }
+
+      - name: Pre-compile baseline test binaries (Linux)
+        if: runner.os == 'Linux' && (github.event_name != 'workflow_dispatch' || inputs.run_ab_bench)
+        shell: bash
+        run: |
+          export GOROOT="$(pwd)/go-tip"
+          export GOTOOLCHAIN=local
+          "$GOROOT/bin/go" test -c -o ./rt_base.test runtime
+          (cd repro && "$GOROOT/bin/go" test -c -o ../repo_base.test .)
+
+      - name: Verify and apply runtime_pinner_lockfree.patch
+        shell: bash
+        run: |
+          cd go-tip
+          git apply --check ../repro/runtime_pinner_lockfree.patch
+          git apply ../repro/runtime_pinner_lockfree.patch
+          git diff --stat
+
+      - name: Run patched runtime & internal/poll tests + 32-bit check + interleaved A/B (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RUN_AB_BENCH: ${{ github.event_name != 'workflow_dispatch' || inputs.run_ab_bench }}
+        run: |
+          $env:GOROOT = (Resolve-Path .\go-tip).Path
+          $env:GOTOOLCHAIN = 'local'
+          $goTip = Join-Path $env:GOROOT 'bin\go.exe'
+          $ver = (& $goTip version)
+          Write-Output "Built patched toolchain: $ver (GOROOT=$env:GOROOT)"
+
+          Write-Output "`n=== 1. Full TestPinner* suite (non-short) ==="
+          $pOut = (& $goTip test -v -count=1 -run '^TestPinner' runtime 2>&1 | Out-String)
+          $pCode = $LASTEXITCODE
+          Write-Output $pOut
+          if ($pCode -ne 0) { exit $pCode }
+          if ($pOut -notmatch '--- PASS: TestPinnerWordBoundaries' -or $pOut -notmatch '--- PASS: TestPinnerConcurrentSharedSpan') {
+            Write-Error "Expected TestPinnerWordBoundaries and TestPinnerConcurrentSharedSpan to run and pass."
+            exit 1
+          }
+
+          Write-Output "`n=== 2. Stress x10 TestPinnerWordBoundaries & TestPinnerConcurrentSharedSpan ==="
+          & $goTip test -count=10 -run '^(TestPinnerWordBoundaries|TestPinnerConcurrentSharedSpan)$' runtime
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Write-Output "`n=== 3. Native 32-bit (GOARCH=386 WoW64) Pinner tests & SameSpanDistinctCacheLines benchmark ==="
+          $env:GOARCH = '386'
+          $env:CGO_ENABLED = '0'
+          & $goTip test -v -count=1 -run '^TestPinner' -bench '^BenchmarkPinnerPinUnpinSameSpanDistinctCacheLines$' -benchtime=50ms runtime
+          $code386 = $LASTEXITCODE
+          Remove-Item Env:\GOARCH, Env:\CGO_ENABLED -ErrorAction SilentlyContinue
+          if ($code386 -ne 0) { exit $code386 }
+
+          Write-Output "`n=== 4. Stdlib runtime & internal/poll (-short) ==="
+          & $goTip test -short -count=1 runtime internal/poll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          @"
+          ## Go Tip Lock-Free Pinner Verification: ``${{ matrix.os }}``
+          - **Base commit**: ``$env:HEAD_SHA``
+          - **Patched toolchain**: ``$ver``
+          - **``TestPinner*`` (full + 10x stress + native ``GOARCH=386``)**: PASS
+          - **``go test -short -count=1 runtime internal/poll``**: PASS
+          "@ | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
+          if ($env:RUN_AB_BENCH -eq 'true') {
+            & $goTip test -c -o .\rt_patch.test.exe runtime
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Push-Location .\repro
+            & $goTip test -c -o ..\repo_patch.test.exe .
+            $code = $LASTEXITCODE
+            Pop-Location
+            if ($code -ne 0) { exit $code }
+
+            python .\repro\scripts\bench_ab.py `
+              --title "Official runtime Pinner benchmarks (${{ matrix.os }})" `
+              --base-bin .\rt_base.test.exe `
+              --patch-bin .\rt_patch.test.exe `
+              --bench '^BenchmarkPinner(PinUnpin$|PinUnpin(Batch|WithGC|Tiny|Double|Multiple|AlreadyMultiPinned|Parallel)|IsPinned)' `
+              --cpu "1,4" `
+              --benchtime "200ms" `
+              --count 8 `
+              --markdown-out "$env:GITHUB_STEP_SUMMARY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+            python .\repro\scripts\bench_ab.py `
+              --title "Shared-span & Windows Socket I/O benchmarks (${{ matrix.os }})" `
+              --base-bin .\repo_base.test.exe `
+              --patch-bin .\repo_patch.test.exe `
+              --bench "^(BenchmarkPinnerSameSpanDistinctCacheLines|BenchmarkPinnerSharedSpan48B|BenchmarkPinnerIsolatedSpan8KB|BenchmarkTCPEcho64B|BenchmarkTCPEcho64BShared|BenchmarkTCPEcho4KB|BenchmarkUDPEcho64B)$" `
+              --cpu "1,4" `
+              --benchtime "250ms" `
+              --count 8 `
+              --markdown-out "$env:GITHUB_STEP_SUMMARY"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run patched runtime & internal/poll tests + race smoke + multi-arch + nosplit + interleaved A/B (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          RUN_AB_BENCH: ${{ github.event_name != 'workflow_dispatch' || inputs.run_ab_bench }}
+        run: |
+          export GOROOT="$(pwd)/go-tip"
+          export GOTOOLCHAIN=local
+          GOTIP="$GOROOT/bin/go"
+          VER="$("$GOTIP" version)"
+          echo "Built patched toolchain: $VER (GOROOT=$GOROOT)"
+
+          echo "=== 1. Full TestPinner* suite (non-short) ==="
+          if ! POUT=$("$GOTIP" test -v -count=1 -run '^TestPinner' runtime 2>&1); then
+            echo "$POUT"
+            exit 1
+          fi
+          echo "$POUT"
+          grep -q -- "--- PASS: TestPinnerWordBoundaries" <<<"$POUT"
+          grep -q -- "--- PASS: TestPinnerConcurrentSharedSpan" <<<"$POUT"
+
+          echo "=== 2. Stress x10 + -race caller smoke test (all TestPinner*) ==="
+          "$GOTIP" test -count=10 -run '^(TestPinnerWordBoundaries|TestPinnerConcurrentSharedSpan)$' runtime
+          "$GOTIP" test -race -v -count=1 -run '^TestPinner' runtime
+
+          echo "=== 3. Cross-compile across LE64/BE64/LE32/BE32 + nosplit (-N -l) budget check ==="
+          for arch in amd64 arm64 s390x 386 mips ppc64; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$GOTIP" test -c -o /dev/null runtime
+            echo "CROSS-COMPILE OK: linux/$arch"
+          done
+          for arch in amd64 arm64 s390x 386; do
+            CGO_ENABLED=0 GOOS=linux GOARCH="$arch" "$GOTIP" test -gcflags="all=-N -l" -c -o /dev/null runtime
+            echo "NOSPLIT (-N -l) OK: linux/$arch"
+          done
+
+          echo "=== 4. Stdlib runtime & internal/poll (-short) ==="
+          "$GOTIP" test -short -count=1 runtime internal/poll
+
+          {
+            echo "## Go Tip Lock-Free Pinner Verification: \`${{ matrix.os }}\`"
+            echo "- **Base commit**: \`$HEAD_SHA\`"
+            echo "- **Patched toolchain**: \`$VER\`"
+            echo "- **\`TestPinner*\` (full + 10x stress + \`-race\` caller smoke test)**: PASS"
+            echo "- **Cross-compile (\`amd64/arm64/s390x/386/mips/ppc64\`) + \`-N -l\` nosplit**: PASS"
+            echo "- **\`go test -short -count=1 runtime internal/poll\`**: PASS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$RUN_AB_BENCH" = "true" ]; then
+            "$GOTIP" test -c -o ./rt_patch.test runtime
+            (cd repro && "$GOTIP" test -c -o ../repo_patch.test .)
+
+            python3 ./repro/scripts/bench_ab.py \
+              --title "Official runtime Pinner benchmarks (${{ matrix.os }})" \
+              --base-bin ./rt_base.test \
+              --patch-bin ./rt_patch.test \
+              --bench '^BenchmarkPinner(PinUnpin$|PinUnpin(Batch|WithGC|Tiny|Double|Multiple|AlreadyMultiPinned|Parallel)|IsPinned)' \
+              --cpu "1,4" \
+              --benchtime "200ms" \
+              --count 8 \
+              --markdown-out "$GITHUB_STEP_SUMMARY"
+
+            python3 ./repro/scripts/bench_ab.py \
+              --title "Shared-span scaling benchmarks (${{ matrix.os }})" \
+              --base-bin ./repo_base.test \
+              --patch-bin ./repo_patch.test \
+              --bench "^(BenchmarkPinnerSameSpanDistinctCacheLines|BenchmarkPinnerSharedSpan48B|BenchmarkPinnerIsolatedSpan8KB)$" \
+              --cpu "1,4" \
+              --benchtime "250ms" \
+              --count 8 \
+              --markdown-out "$GITHUB_STEP_SUMMARY"
+          fi
