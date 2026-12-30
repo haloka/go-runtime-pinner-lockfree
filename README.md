@@ -19,8 +19,8 @@ Independent root-cause analysis, cross-platform shared-span benchmarks, Windows 
 | Stage | Status | Reference |
 |---|---|---|
 | Local Windows 11 RCA, `pprof`, & Interleaved `AB/BA` (`n=8`) Verification | **Completed** | [REPORT.md](./REPORT.md) |
-| Multi-OS GitHub Actions CI (`windows-2022`, `windows-2025`, `ubuntu-latest`, `GOARCH=386`, `-N -l` `nosplit`, `-race` smoke) | **Completed (7/7 PASS)** | [Actions Run #52692793100](https://github.com/haloka/go-runtime-pinner-lockfree/actions/runs/52692793100) |
-| Upstream `golang/go` Issue | Draft ready | [UPSTREAM_ISSUE_DRAFT.md](./UPSTREAM_ISSUE_DRAFT.md) |
+| Multi-OS GitHub Actions CI (`windows-2022`, `windows-2025`, `ubuntu-latest`, `GOARCH=386`, `-N -l` `nosplit`, `-race` smoke) | **Completed (7/7 PASS)** | [Actions Run #52692793100](https://github.com/haloka/go-runtime-pinner-lockfree/actions/runs/52692793100) / [#52694598008](https://github.com/haloka/go-runtime-pinner-lockfree/actions/runs/52694598008) |
+| Upstream `golang/go` Issue | **Opened** | [golang/go#84524](https://github.com/golang/go/issues/84524) ([draft](./UPSTREAM_ISSUE_DRAFT.md)) |
 | Upstream Gerrit CL (`src/runtime/pinner.go`) | Ready once Issue triaged | [runtime_pinner_lockfree.patch](./runtime_pinner_lockfree.patch) |
 
 ## Verified Across 4 Environments (`golang/go` `7e6bb527`, Interleaved `AB/BA`, `n=8`)

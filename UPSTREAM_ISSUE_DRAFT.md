@@ -1,6 +1,6 @@
 # Upstream `golang/go` Issue Draft
 
-> **Filing guidance (GitHub `golang/go` -> New Issue -> Bugs / Performance)**:
+> **Status**: Opened as [golang/go#84524](https://github.com/golang/go/issues/84524).
 > - Do **not** paste raw patches into the Issue body; link the companion repro/benchmark repository and submit the patch via Gerrit CL once maintainers confirm direction.
 
 ---
@@ -33,6 +33,17 @@ Tracing the cause:
 Minimal cross-platform reproducer (allocates pointer-containing 8-byte objects so they occupy one 8 KiB span across 4 distinct 64-byte `pinnerBits` cache lines, isolating `span.speciallock` contention from `pinnerBits` false sharing):
 
 ```go
+package pinnerrepro
+
+import (
+	"cmp"
+	"runtime"
+	"slices"
+	"sync/atomic"
+	"testing"
+	"unsafe"
+)
+
 func BenchmarkPinnerSameSpanDistinctCacheLines(b *testing.B) {
 	type scanObj8 struct{ p *byte }
 	objs := make([]*scanObj8, 4096)
@@ -71,6 +82,8 @@ func BenchmarkPinnerSameSpanDistinctCacheLines(b *testing.B) {
 }
 ```
 
+Run with `go test -run=^$ -bench=BenchmarkPinnerSameSpanDistinctCacheLines -cpu=1,4 .`.
+
 Full cross-platform reproducer, Windows overlapped TCP/UDP benchmarks, `pprof` profiles, and multi-OS CI results: https://github.com/haloka/go-runtime-pinner-lockfree
 
 ### What did you see happen?
@@ -79,6 +92,7 @@ Full cross-platform reproducer, Windows overlapped TCP/UDP benchmarks, `pprof` p
    - `BenchmarkPinnerSameSpanDistinctCacheLines` (`P=1`): `47.68 ns/op`
    - `BenchmarkPinnerSameSpanDistinctCacheLines-4` (`P=4`): **`82.82 ns/op`** (negative scaling despite 4 distinct `pinnerBits` cache lines)
    - `BenchmarkPinnerSameSpanDistinctCacheLines-20` (`P=20`): **`95.78 ns/op`**
+   - Same collapse reproduces on Linux (`ubuntu-latest`, 4 vCPU): `46.87 ns/op` (`P=1`) -> **`128.80 ns/op`** (`P=4`).
 2. **Real Windows overlapped UDP echo (`BenchmarkUDPEcho64B-20`, pre-opened per-worker UDP socket pairs using `ReadFromUDPAddrPort`/`WriteToUDPAddrPort`)**:
    - `go tool pprof -top -focus='setPinned|unpinObjects'` shows **`29.43%` of total CPU** (`11.50s / 39.07s`) spent in `setPinned` + `unpinObjects`.
    - `go tool pprof -top -focus='runtime\.lock'` shows **`26.16%` of total CPU** (`10.22s / 39.07s`) spent in `runtime.lock2` (`span.speciallock`) under `internal/poll.(*FD).execIO` (`22.01%` in `runtime.semasleep`).
@@ -123,3 +137,7 @@ Note on `BenchmarkPinnerSharedSpan48B`: for 48-byte objects packed ~170 per 8 Ki
 Tests verified: `go test -short runtime internal/poll`, full `TestPinner*` (including new `TestPinnerWordBoundaries` and `TestPinnerConcurrentSharedSpan`), native `GOARCH=386` execution, cross-compilation for `linux/{amd64,arm64,s390x,386,mips,ppc64}`, and `-gcflags=all=-N -l` `nosplit` checks across `amd64/arm64/s390x/386`.
 
 Happy to send a Gerrit CL if this direction looks good to the runtime team.
+
+### How did you discover this issue?
+
+Discovered while benchmarking and CPU-profiling (`go tool pprof`) high-concurrency TCP/UDP and HTTP/1.1 workloads on Windows after upgrading to Go 1.27.4. The CPU profile showed unexpectedly high `runtime.lock2` / `runtime.semasleep` time inside `internal/poll.(*FD).execIO` -> `runtime.setPinned` / `runtime.unpinObjects`. Inspecting `internal/poll/fd_windows.go` and `runtime/pinner.go` on `master` confirmed that `span.speciallock` is still taken unconditionally on every single-pin/unpin call, which I then isolated into the minimal cross-platform shared-span benchmark above and verified across Linux and Windows Server runners.

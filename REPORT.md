@@ -81,7 +81,7 @@ For any span whose `pinnerBits` bitmap has been allocated, each object occupies 
 
 Key design elements:
 1. **Uniform 4-byte-aligned 32-bit atomics on `pinnerBits`**:
-   - `mspan.newPinnerBits()` allocates via `newMarkBits(uintptr(s.nelems) * 2)` (`src/runtime/mheap.go:2914`). `newArenaMayUnlock()` and `tryAlloc()` guarantee that every `pinnerBits` allocation is **8-byte aligned**, **padded to a multiple of 8 bytes**, and **zero-initialized** (including `nelems == 1` large spans, which receive 8 bytes).
+   - `mspan.newPinnerBits()` allocates via `newMarkBits(uintptr(s.nelems) * 2)` (`src/runtime/mheap.go:2917`). `newArenaMayUnlock()` and `tryAlloc()` guarantee that every `pinnerBits` allocation is **8-byte aligned**, **padded to a multiple of 8 bytes**, and **zero-initialized** (including `nelems == 1` large spans, which receive 8 bytes).
    - A `//go:nosplit` helper `(*pinnerBits).wordOfObject(n uintptr) (wordp *uint32, pinMask, multiMask uint32)` computes the aligned `*uint32` word and bit masks using `goarch.BigEndian` byte shifts (`(3 - subByte) * 8` on big-endian; `subByte * 8` on little-endian). Because `bitIdx = 2*n` is always even, the 2-bit pair never crosses a byte boundary.
    - Replacing `pinState` / `ofObject` (`atomic.Load8` / `atomic.Store8`) with `wordOfObject` ensures all concurrent accesses (`isPinned`, `setPinned`, `setPinnedSlow`, `unpinObjects`, `unpinObjectsSlow`) use uniform 32-bit aligned atomics (`atomic.Load`, `atomic.Cas`, `atomic.And`, `atomic.And32`), eliminating mixed-width atomic hazards on every architecture.
 2. **Bounded lock-free `00 <-> 01` fast paths**:
