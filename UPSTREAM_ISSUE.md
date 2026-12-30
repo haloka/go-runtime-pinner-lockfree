@@ -1,17 +1,6 @@
-# Upstream `golang/go` Issue Draft
+# runtime: Pinner.Pin/Unpin unconditionally acquire span.speciallock, causing contention on shared spans (e.g. Windows overlapped I/O)
 
-> **Status**: Opened as [golang/go#84524](https://github.com/golang/go/issues/84524).
-> - Do **not** paste raw patches into the Issue body; link the companion repro/benchmark repository and submit the patch via Gerrit CL once maintainers confirm direction.
-
----
-
-## Title
-
-`runtime: Pinner.Pin/Unpin unconditionally acquire span.speciallock, causing contention on shared spans (e.g. Windows overlapped I/O)`
-
----
-
-## Body
+> Filed as [golang/go#84524](https://github.com/golang/go/issues/84524).
 
 ### Go version
 

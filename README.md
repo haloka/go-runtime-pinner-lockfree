@@ -20,7 +20,7 @@ Independent root-cause analysis, cross-platform shared-span benchmarks, Windows 
 |---|---|---|
 | Local Windows 11 RCA, `pprof`, & Interleaved `AB/BA` (`n=8`) Verification | **Completed** | [REPORT.md](./REPORT.md) |
 | Multi-OS GitHub Actions CI (`windows-2022`, `windows-2025`, `ubuntu-latest`, `GOARCH=386`, `-N -l` `nosplit`, `-race` smoke) | **Completed (7/7 PASS)** | [Actions Run #52692793100](https://github.com/haloka/go-runtime-pinner-lockfree/actions/runs/52692793100) / [#52694598008](https://github.com/haloka/go-runtime-pinner-lockfree/actions/runs/52694598008) |
-| Upstream `golang/go` Issue | **Opened** | [golang/go#84524](https://github.com/golang/go/issues/84524) ([draft](./UPSTREAM_ISSUE_DRAFT.md)) |
+| Upstream `golang/go` Issue | **Opened** | [golang/go#84524](https://github.com/golang/go/issues/84524) ([archive](./UPSTREAM_ISSUE.md)) |
 | Upstream Gerrit CL (`src/runtime/pinner.go`) | Ready once Issue triaged | [runtime_pinner_lockfree.patch](./runtime_pinner_lockfree.patch) |
 
 ## Verified Across 4 Environments (`golang/go` `7e6bb527`, Interleaved `AB/BA`, `n=8`)
@@ -73,7 +73,7 @@ All `p`-values are exact two-sided Mann-Whitney U (`scripts/bench_ab.py`). **Zer
 - [`runtime_pinner_lockfree.patch`](./runtime_pinner_lockfree.patch) — Clean unified diff against `golang/go` `master` (`src/runtime/pinner.go`, `src/runtime/mheap.go`, `src/runtime/pinner_test.go`).
 - [`scripts/bench_ab.py`](./scripts/bench_ab.py) — Strictly interleaved `AB/BA` benchmark runner with exact two-sided Mann-Whitney U / midrank permutation `p`-values.
 - [`REPORT.md`](./REPORT.md) — Full root-cause analysis report including background, concurrency proof, and complete benchmark tables.
-- [`UPSTREAM_ISSUE_DRAFT.md`](./UPSTREAM_ISSUE_DRAFT.md) — Ready-to-file English `golang/go` Issue / CL rationale draft.
+- [`UPSTREAM_ISSUE.md`](./UPSTREAM_ISSUE.md) — Archived text of upstream [golang/go#84524](https://github.com/golang/go/issues/84524).
 - [`.github/workflows/verify-pinner.yml`](./.github/workflows/verify-pinner.yml) — Multi-OS CI verifying `windows-2022`, `windows-2025`, `ubuntu-latest`, native `GOARCH=386`, 6-architecture cross-compile, `-gcflags=all=-N -l` `nosplit`, and interleaved `AB/BA` benchmarks.
 - [`LICENSE`](./LICENSE) — MIT License.
 
